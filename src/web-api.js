@@ -3,31 +3,13 @@
 const crypto = require('crypto');
 const { createBot } = require('./bot');
 const { createWebStore } = require('./web-store');
+const { buttonsOf } = require('./keyboard');
 
 function sameSecret(left, right) {
   const a = Buffer.from(String(left || ''));
   const b = Buffer.from(String(right || ''));
   if (!a.length || a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
-}
-
-function buttonsOf(keyboard) {
-  if (!keyboard) return [];
-  let parsed = keyboard;
-  if (typeof keyboard === 'string') {
-    try { parsed = JSON.parse(keyboard); } catch (error) { return []; }
-  }
-  const rows = parsed && Array.isArray(parsed.buttons) ? parsed.buttons : [];
-  return rows.map(row => (row || []).map(button => {
-    const action = button && button.action ? button.action : {};
-    let payload = {};
-    try { payload = JSON.parse(action.payload || '{}'); } catch (error) { payload = {}; }
-    return {
-      label: String(action.label || '').slice(0, 40),
-      payload,
-      color: button && button.color ? String(button.color) : 'secondary'
-    };
-  }).filter(button => button.label));
 }
 
 function recipeOf(user) {
@@ -44,88 +26,60 @@ function recipeOf(user) {
   };
 }
 
-function publicMessages(messages) {
-  return (messages || []).map(message => {
-    const item = {
-      role: 'assistant',
-      text: String(message && message.text || ''),
-      buttons: buttonsOf(message && message.keyboard)
-    };
-    const photo = message && message.photo;
-    if (photo && photo.bytes && photo.bytes.length && photo.bytes.length < 400000) {
-      const mime = photo.mime === 'image/png' ? 'image/png' : 'image/jpeg';
-      item.photo = `data:${mime};base64,${Buffer.from(photo.bytes).toString('base64')}`;
-    }
-    return item;
-  });
-}
-
 function createWebApi(options) {
   const key = String(options.key || '');
   const store = options.store;
   const webStore = createWebStore(store);
   const config = Object.assign({}, options.config, { subscribersOnly: false });
-  const bot = createBot({
-    store: webStore,
-    giga: options.giga,
-    config,
-    lessons: options.lessons || [],
-    send: async () => {},
-    member: null,
-    post: null,
-    profile: null,
-    typing: null
-  });
 
   function authorized(req) {
     const header = String(req.headers['x-kitchen-web-key'] || '');
     return sameSecret(header, key);
   }
 
-  async function snapshot(userId) {
-    const user = await store.getWebUser(userId);
+  async function snapshot(userId, after) {
+    const user = await store.getUser(userId);
     const card = store.linkWebClient ? await store.linkWebClient(userId) : (store.findClient ? await store.findClient(userId) : null);
+    const log = store.listMessages ? await store.listMessages(userId, after) : [];
     return {
       linked: Boolean(card),
       blocked: Boolean(card && card.blocked),
-      log: user && Array.isArray(user.webLog) ? user.webLog : [],
+      log,
+      lastId: log.length ? log[log.length - 1].id : (Number(after) || 0),
       recipe: recipeOf(user)
     };
   }
 
-  async function turn(userId, text, payload) {
+  async function turn(userId, text, payload, requestKey) {
     const card = store.linkWebClient ? await store.linkWebClient(userId) : (store.findClient ? await store.findClient(userId) : null);
     if (card && card.blocked) {
       return { linked: true, blocked: true, messages: [{ role: 'assistant', text: 'Сейчас бот вам не отвечает.', buttons: [] }], recipe: null };
     }
-    const collected = [];
+    const keyName = String(requestKey || '').slice(0, 120);
     const live = createBot({
       store: webStore,
       giga: options.giga,
       config,
       lessons: options.lessons || [],
-      send: async (_peer, messageText, keyboard, photo) => {
-        collected.push({ text: messageText, keyboard, photo });
-      },
+      send: async () => {},
       member: null,
       post: null,
       profile: null
     });
-    await live.handle({
+    const produced = await live.handle({
       userId,
       peerId: userId,
       text: String(text || '').slice(0, 500),
       payload: payload && typeof payload === 'object' ? payload : null,
-      place: 'dm'
+      place: 'web',
+      requestKey: keyName
     });
-    const user = (await store.getWebUser(userId)) || { id: userId, webLog: [] };
-    const log = Array.isArray(user.webLog) ? user.webLog.slice() : [];
-    if (String(text || '').trim()) log.push({ role: 'user', text: String(text).slice(0, 500), buttons: [] });
-    const replies = publicMessages(collected);
-    for (const reply of replies) log.push(reply);
-    user.id = userId;
-    user.webLog = log.slice(-40);
-    await store.saveWebUser(user);
+    const user = (await store.getUser(userId)) || { id: userId };
+    const replies = (produced || []).map(message => ({
+      role: 'assistant',
+      text: String(message && message.text || ''),
+      buttons: Array.isArray(message && message.buttons) ? message.buttons : buttonsOf(message && message.keyboard)
+    }));
     return {
       linked: Boolean(card),
       blocked: false,
@@ -154,7 +108,7 @@ function createWebApi(options) {
         send(400, { error: 'Нет пользователя.' });
         return true;
       }
-      send(200, await snapshot(userId));
+      send(200, await snapshot(userId, url.searchParams.get('after')));
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/web/turn') {
@@ -167,14 +121,14 @@ function createWebApi(options) {
         return true;
       }
       const payload = body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload) ? body.payload : null;
-      send(200, await turn(id, body.text, payload));
+      send(200, await turn(id, body.text, payload, body.requestKey));
       return true;
     }
     send(405, { error: 'Метод не поддерживается.' });
     return true;
   }
 
-  return { handle, turn, snapshot, bot };
+  return { handle, turn, snapshot };
 }
 
-module.exports = { createWebApi, buttonsOf };
+module.exports = { createWebApi };

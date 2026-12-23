@@ -4,6 +4,7 @@ const { Pool } = require('pg');
 const { matchCatalog } = require('./catalog');
 const { familyIds } = require('./menu');
 const { groupLibrary } = require('./store');
+const { mergeBooks, bookOf, dialogOf, attachBook } = require('./book');
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS clients (
@@ -83,6 +84,42 @@ const SCHEMA = [
     user_id BIGINT PRIMARY KEY,
     body JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS client_book (
+    user_id BIGINT PRIMARY KEY,
+    favorites JSONB NOT NULL DEFAULT '[]'::jsonb,
+    book JSONB NOT NULL DEFAULT '[]'::jsonb,
+    fav_seq INTEGER NOT NULL DEFAULT 0,
+    book_seq INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS client_dialog (
+    user_id BIGINT PRIMARY KEY,
+    body JSONB NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS client_message (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    channel TEXT NOT NULL,
+    role TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    buttons JSONB,
+    incomplete BOOLEAN NOT NULL DEFAULT false,
+    request_key TEXT,
+    created_at TIMESTAMPTZ
+  )`,
+  `CREATE INDEX IF NOT EXISTS client_message_user_idx ON client_message (user_id, id)`,
+  `CREATE TABLE IF NOT EXISTS client_request (
+    request_key TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    response JSONB,
+    delivered BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`
 ];
 
@@ -117,8 +154,91 @@ function createClients(connectionString, options) {
 
   async function init() {
     for (const sql of SCHEMA) await query(sql);
+    await migrateUnified();
     const count = await query('SELECT COUNT(*)::int AS n FROM clients');
     return Number(count.rows[0] && count.rows[0].n) || 0;
+  }
+
+  async function migrateUnified() {
+    const flag = await query(`SELECT value FROM bot_settings WHERE key = 'unified_migrated'`);
+    if (flag.rows[0] && flag.rows[0].value && flag.rows[0].value.done) return { migrated: false };
+    const ids = await query(`
+      SELECT user_id::text AS user_id FROM client_state
+      UNION
+      SELECT user_id::text AS user_id FROM web_dialog_state
+    `);
+    const skipped = [];
+    for (const row of ids.rows) {
+      const result = await migrateUser(row.user_id);
+      if (result && result.skipped) skipped.push(row.user_id);
+    }
+    if (skipped.length) {
+      const error = new Error('Миграция книги остановлена: объединение превышает лимит.');
+      error.skipped = skipped.length;
+      throw error;
+    }
+    await query(
+      `INSERT INTO bot_settings (key, value) VALUES ('unified_migrated', $1::jsonb)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [JSON.stringify({ done: true, at: new Date().toISOString() })]
+    );
+    return { migrated: true, users: ids.rows.length };
+  }
+
+  async function migrateUser(userId) {
+    const id = cleanId(userId);
+    if (!id) return null;
+    const existing = await query('SELECT user_id FROM client_dialog WHERE user_id = $1', [id]);
+    if (existing.rows[0]) return { skipped: false };
+    const vk = await query('SELECT body, updated_at FROM client_state WHERE user_id = $1', [id]);
+    const web = await query('SELECT body, updated_at FROM web_dialog_state WHERE user_id = $1', [id]);
+    const vkBody = vk.rows[0] && vk.rows[0].body;
+    const webBody = web.rows[0] && web.rows[0].body;
+    const merged = mergeBooks(vkBody || {}, webBody || {});
+    if (merged.overflow) return { skipped: true };
+    const vkAt = vk.rows[0] && Date.parse(vk.rows[0].updated_at) || 0;
+    const webAt = web.rows[0] && Date.parse(web.rows[0].updated_at) || 0;
+    const source = webAt > vkAt ? (webBody || vkBody || { id }) : (vkBody || webBody || { id });
+    const dialog = dialogOf(Object.assign({ id }, source));
+    dialog.id = id;
+    if (!Array.isArray(dialog.history)) dialog.history = [];
+    await query(
+      `INSERT INTO client_book (user_id, favorites, book, fav_seq, book_seq)
+       VALUES ($1, $2::jsonb, $3::jsonb, $4, $5)
+       ON CONFLICT (user_id) DO NOTHING`,
+      [id, JSON.stringify(merged.favorites), JSON.stringify(merged.book), merged.favSeq, merged.bookSeq]
+    );
+    await query(
+      `INSERT INTO client_dialog (user_id, body) VALUES ($1, $2::jsonb)
+       ON CONFLICT (user_id) DO NOTHING`,
+      [id, JSON.stringify(dialog)]
+    );
+    const history = Array.isArray(vkBody && vkBody.history) ? vkBody.history : [];
+    if (history.length) {
+      await query(
+        `INSERT INTO client_message (user_id, channel, role, body, incomplete)
+         VALUES ($1, 'vk', 'note', $2, true)`,
+        [id, 'Неполная история ВКонтакте. Ниже только сохранённый контекст помощника, без дат и без полной переписки.']
+      );
+      for (const item of history) {
+        if (!item || (item.role !== 'user' && item.role !== 'assistant') || !item.content) continue;
+        await query(
+          `INSERT INTO client_message (user_id, channel, role, body, incomplete)
+           VALUES ($1, 'vk', $2, $3, true)`,
+          [id, item.role, String(item.content)]
+        );
+      }
+    }
+    const webLog = Array.isArray(webBody && webBody.webLog) ? webBody.webLog : [];
+    for (const item of webLog) {
+      if (!item || !item.text) continue;
+      await query(
+        `INSERT INTO client_message (user_id, channel, role, body, buttons, incomplete)
+         VALUES ($1, 'web', $2, $3, $4::jsonb, false)`,
+        [id, item.role === 'user' ? 'user' : 'assistant', String(item.text), JSON.stringify(item.buttons || [])]
+      );
+    }
+    return { skipped: false };
   }
 
   async function ensureClient(userId, profile, groupId, extra) {
@@ -163,13 +283,64 @@ function createClients(connectionString, options) {
     return { isNew: Boolean(inserted.rows[0]), blocked: Boolean(row.blocked), name: row.name || '' };
   }
 
-  async function getUser(userId) {
+  async function readUnified(userId) {
     const id = cleanId(userId);
     if (!id) return null;
-    const result = await query('SELECT body FROM client_state WHERE user_id = $1', [id]);
-    const body = result.rows[0] && result.rows[0].body;
-    if (!body || typeof body !== 'object') return null;
-    return structuredClone(body);
+    await migrateUser(id);
+    const dialog = await query('SELECT body FROM client_dialog WHERE user_id = $1', [id]);
+    const book = await query('SELECT favorites, book, fav_seq, book_seq FROM client_book WHERE user_id = $1', [id]);
+    if (!dialog.rows[0] && !book.rows[0]) return null;
+    const body = dialog.rows[0] && dialog.rows[0].body && typeof dialog.rows[0].body === 'object'
+      ? dialog.rows[0].body
+      : { id };
+    const packed = book.rows[0] ? {
+      favorites: book.rows[0].favorites,
+      book: book.rows[0].book,
+      favSeq: book.rows[0].fav_seq,
+      bookSeq: book.rows[0].book_seq
+    } : bookOf(null);
+    const user = attachBook(body, packed);
+    user.id = id;
+    return user;
+  }
+
+  async function writeUnified(user) {
+    const id = cleanId(user && user.id);
+    if (!id) return;
+    const book = bookOf(user);
+    const dialog = dialogOf(user);
+    dialog.id = id;
+    await query(
+      `INSERT INTO client_book (user_id, favorites, book, fav_seq, book_seq, version, updated_at)
+       VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, 1, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET
+         favorites = EXCLUDED.favorites,
+         book = EXCLUDED.book,
+         fav_seq = EXCLUDED.fav_seq,
+         book_seq = EXCLUDED.book_seq,
+         version = client_book.version + 1,
+         updated_at = NOW()`,
+      [id, JSON.stringify(book.favorites), JSON.stringify(book.book), book.favSeq, book.bookSeq]
+    );
+    await query(
+      `INSERT INTO client_dialog (user_id, body, version, updated_at)
+       VALUES ($1, $2::jsonb, 1, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET
+         body = EXCLUDED.body,
+         version = client_dialog.version + 1,
+         updated_at = NOW()`,
+      [id, JSON.stringify(dialog)]
+    );
+    await query(
+      `INSERT INTO client_state (user_id, body, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET body = EXCLUDED.body, updated_at = NOW()`,
+      [id, JSON.stringify(attachBook(dialog, book))]
+    );
+  }
+
+  async function getUser(userId) {
+    return readUnified(userId);
   }
 
   async function findClient(userId) {
@@ -195,56 +366,113 @@ function createClients(connectionString, options) {
     return findClient(id);
   }
 
-  function seedWebUser(id, vkUser) {
-    if (!vkUser || typeof vkUser !== 'object') return null;
-    return {
-      id: String(id),
-      mode: 'menu',
-      draft: {},
-      lastRecipe: null,
-      stepIndex: 0,
-      favorites: Array.isArray(vkUser.favorites) ? structuredClone(vkUser.favorites) : [],
-      favSeq: Number(vkUser.favSeq) || 0,
-      book: Array.isArray(vkUser.book) ? structuredClone(vkUser.book) : [],
-      bookSeq: Number(vkUser.bookSeq) || 0,
-      history: [],
-      usageDay: '',
-      usageCount: 0,
-      wallDay: '',
-      wallCount: 0,
-      webLog: []
-    };
-  }
-
   async function getWebUser(userId) {
-    const id = cleanId(userId);
-    if (!id) return null;
-    const result = await query('SELECT body FROM web_dialog_state WHERE user_id = $1', [id]);
-    const body = result.rows[0] && result.rows[0].body;
-    if (body && typeof body === 'object') return structuredClone(body);
-    return seedWebUser(id, await getUser(id));
+    return readUnified(userId);
   }
 
   async function saveWebUser(user) {
-    const id = cleanId(user && user.id);
-    if (!id) return;
-    await query(
-      `INSERT INTO web_dialog_state (user_id, body, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (user_id) DO UPDATE SET body = EXCLUDED.body, updated_at = NOW()`,
-      [id, JSON.stringify(user)]
-    );
+    return writeUnified(user);
   }
 
   async function saveUser(user) {
-    const id = cleanId(user && user.id);
-    if (!id) return;
-    await query(
-      `INSERT INTO client_state (user_id, body, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (user_id) DO UPDATE SET body = EXCLUDED.body, updated_at = NOW()`,
-      [id, JSON.stringify(user)]
+    return writeUnified(user);
+  }
+
+  async function withUserLock(userId, fn) {
+    const id = cleanId(userId);
+    if (!id) return fn();
+    const client = await pool.connect();
+    try {
+      await client.query('SELECT pg_advisory_lock(hashtext($1))', [id]);
+      return await fn();
+    } finally {
+      try { await client.query('SELECT pg_advisory_unlock(hashtext($1))', [id]); } catch (error) {}
+      client.release();
+    }
+  }
+
+  async function listMessages(userId, after) {
+    const id = cleanId(userId);
+    if (!id) return [];
+    await migrateUser(id);
+    const cursor = Number(after) || 0;
+    const result = await query(
+      `SELECT id, channel, role, body, buttons, incomplete, created_at
+       FROM client_message WHERE user_id = $1 AND id > $2 ORDER BY id ASC LIMIT 200`,
+      [id, cursor]
     );
+    return result.rows.map(row => ({
+      id: Number(row.id),
+      channel: row.channel,
+      role: row.role,
+      text: row.body || '',
+      buttons: Array.isArray(row.buttons) ? row.buttons : [],
+      incomplete: Boolean(row.incomplete),
+      createdAt: row.created_at
+    }));
+  }
+
+  async function appendMessage(userId, message) {
+    const id = cleanId(userId);
+    if (!id || !message) return null;
+    const result = await query(
+      `INSERT INTO client_message (user_id, channel, role, body, buttons, incomplete, request_key, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, NOW())
+       RETURNING id`,
+      [
+        id,
+        message.channel === 'vk' ? 'vk' : 'web',
+        message.role === 'user' ? 'user' : (message.role === 'note' ? 'note' : 'assistant'),
+        String(message.text || '').slice(0, 4000),
+        JSON.stringify(message.buttons || []),
+        Boolean(message.incomplete),
+        message.requestKey || null
+      ]
+    );
+    return result.rows[0] ? Number(result.rows[0].id) : null;
+  }
+
+  async function clearMessages(userId) {
+    const id = cleanId(userId);
+    if (!id) return;
+    await query('DELETE FROM client_message WHERE user_id = $1', [id]);
+  }
+
+  async function beginRequest(userId, requestKey) {
+    const id = cleanId(userId);
+    const key = String(requestKey || '').slice(0, 120);
+    if (!id || !key) return { fresh: true };
+    const found = await query('SELECT status, response, delivered, updated_at FROM client_request WHERE request_key = $1', [key]);
+    const row = found.rows[0];
+    if (row && row.status === 'done') return { fresh: false, done: true, response: row.response, delivered: Boolean(row.delivered) };
+    if (row && row.status === 'pending') {
+      const age = Date.now() - Date.parse(row.updated_at);
+      if (age < 120000) return { fresh: false, pending: true };
+      await query(`UPDATE client_request SET status = 'interrupted', updated_at = NOW() WHERE request_key = $1`, [key]);
+      return { fresh: false, interrupted: true };
+    }
+    await query(
+      `INSERT INTO client_request (request_key, user_id, status)
+       VALUES ($1, $2, 'pending')
+       ON CONFLICT (request_key) DO UPDATE SET status = 'pending', updated_at = NOW()`,
+      [key, id]
+    );
+    return { fresh: true };
+  }
+
+  async function finishRequest(requestKey, response) {
+    const key = String(requestKey || '').slice(0, 120);
+    if (!key) return;
+    await query(
+      `UPDATE client_request SET status = 'done', response = $2::jsonb, updated_at = NOW() WHERE request_key = $1`,
+      [key, JSON.stringify(response || {})]
+    );
+  }
+
+  async function markDelivered(requestKey) {
+    const key = String(requestKey || '').slice(0, 120);
+    if (!key) return;
+    await query(`UPDATE client_request SET delivered = true, updated_at = NOW() WHERE request_key = $1`, [key]);
   }
 
   async function note(userId, kind, body) {
@@ -487,9 +715,12 @@ function createClients(connectionString, options) {
        WHERE user_id = $1 ORDER BY id DESC LIMIT 40`,
       [id]
     );
-    const state = await query('SELECT body FROM client_state WHERE user_id = $1', [id]);
-    const body = state.rows[0] && state.rows[0].body;
-    const favorites = body && Array.isArray(body.favorites) ? body.favorites.map(item => item.title).filter(Boolean) : [];
+    const state = await query('SELECT favorites FROM client_book WHERE user_id = $1', [id]);
+    const legacy = state.rows[0] ? null : await query('SELECT body FROM client_state WHERE user_id = $1', [id]);
+    const bookRows = state.rows[0] && Array.isArray(state.rows[0].favorites)
+      ? state.rows[0].favorites
+      : (legacy && legacy.rows[0] && legacy.rows[0].body && Array.isArray(legacy.rows[0].body.favorites) ? legacy.rows[0].body.favorites : []);
+    const favorites = bookRows.map(item => item.title).filter(Boolean);
     const shared = await query(
       `SELECT id::text AS id, title, source, status, COALESCE(post_id::text, '') AS post_id, created_at
        FROM shared_recipes WHERE user_id = $1 ORDER BY id DESC LIMIT 20`,
@@ -661,6 +892,14 @@ function createClients(connectionString, options) {
     saveUser,
     getWebUser,
     saveWebUser,
+    withUserLock,
+    listMessages,
+    appendMessage,
+    clearMessages,
+    beginRequest,
+    finishRequest,
+    markDelivered,
+    migrateUnified,
     findClient,
     linkWebClient,
     ensureClient,

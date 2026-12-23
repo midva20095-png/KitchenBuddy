@@ -146,6 +146,8 @@ function helpText() {
     'В книге рецепты лежат по разделам. «Новый раздел» заводит свой, например «Завтраки».',
     '«Список по разделам» показывает общую книгу: разделы и рецепты кнопками, если кнопка включена.',
     '«открой 1» открывает рецепт, «удали 2» убирает его.',
+    '«Новый диалог» сбрасывает контекст, история остаётся.',
+    '«Очистить историю» удаляет историю помощника на сервере для сайта и ВКонтакте. Сообщения в приложении ВКонтакте и кулинарная книга остаются.',
     'Фото не разбираю.'
   ].join('\n');
 }
@@ -192,6 +194,9 @@ function actionOf(text, payload) {
   if (['диетическое'].includes(value)) return 'diet';
   if (['найти', 'найди', 'поиск', 'поиск рецептов', 'общий поиск', 'найти рецепт'].includes(value)) return 'search';
   if (['список по разделам', 'общие разделы', 'общая книга'].includes(value)) return 'public';
+  if (['новый диалог', 'новый разговор'].includes(value)) return 'newchat';
+  if (['очистить историю', 'очисти историю'].includes(value)) return 'clearask';
+  if (['да, очистить историю', 'подтверждаю очистку истории'].includes(value)) return 'clearhistory';
   return '';
 }
 
@@ -1066,6 +1071,27 @@ function turn(user, input, ctx) {
   }
   const action = actionOf(text, payload);
   if (action === 'menu') return menuTurn(source, ctx);
+  if (action === 'newchat') {
+    source.mode = 'menu';
+    source.draft = {};
+    source.history = [];
+    source.stepIndex = 0;
+    return { user: source, messages: [say('Новый диалог. Контекст сброшен, сохранённая история на месте.', menuKeyboard())], job: null, historyAction: 'newchat' };
+  }
+  if (action === 'clearask') {
+    source.mode = 'menu';
+    source.draft = { confirmClear: true };
+    return { user: source, messages: [say('Очистить историю помощника на сервере? Это затронет сайт и продолжение в боте. Сообщения в приложении ВКонтакте и кулинарная книга останутся. Напишите «да, очистить историю».', menuKeyboard())], job: null };
+  }
+  if (action === 'clearhistory') {
+    if (!(source.draft && source.draft.confirmClear) && !(payload && payload.confirm)) {
+      return turn(source, { text: 'очистить историю', payload: null, place: 'dm', userId: source.id }, ctx);
+    }
+    source.mode = 'menu';
+    source.draft = {};
+    source.history = [];
+    return { user: source, messages: [say('История помощника на сервере очищена. Кулинарная книга сохранена.', menuKeyboard())], job: null, historyAction: 'clearhistory' };
+  }
   if (action === 'help') {
     source.mode = 'menu';
     source.draft = {};

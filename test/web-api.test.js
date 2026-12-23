@@ -39,8 +39,8 @@ test('веб-диалог не меняет состояние переписк�
   assert.equal(denied.messages[0].buttons[0][0].label, 'Поиск рецептов');
 
   const vk = await store.getUser('42');
-  assert.equal(vk.mode, 'search');
-  assert.equal(vk.draft.dish, 'борщ');
+  assert.equal(vk.mode, 'menu');
+  assert.equal(vk.favorites[0].title, 'Сырники');
   assert.equal(vk.history.length, 1);
 
   const web = await store.getWebUser('42');

@@ -10,6 +10,7 @@ const { withChatLink } = require('./postlink');
 const { formatRecipe } = require('./recipe');
 const { sectionGuess } = require('./menu');
 const { messagesClosed } = require('./mail');
+const { buttonsOf } = require('./keyboard');
 
 const FAIL = 'В базе сейчас нет ответа. Напишите ещё раз через минуту.';
 
@@ -50,6 +51,8 @@ function createBot(options) {
   const tails = new Map();
   let active = 0;
   const waiters = [];
+  let activeChannel = 'vk';
+  let activeRequest = '';
 
   function rememberSeen(key) {
     if (!key) return false;
@@ -157,6 +160,21 @@ function createBot(options) {
     return next;
   }
 
+  async function rememberLine(userId, channel, role, message, requestKey) {
+    if (!store.appendMessage || !userId) return;
+    try {
+      await store.appendMessage(userId, {
+        channel,
+        role,
+        text: message && message.text,
+        buttons: message && message.buttons ? message.buttons : undefined,
+        requestKey
+      });
+    } catch (error) {
+      console.error('Сообщение в общую историю не записалось.');
+    }
+  }
+
   async function deliver(peer, messages) {
     const out = [];
     const userId = String(peer || '').replace(/\D/g, '');
@@ -164,6 +182,10 @@ function createBot(options) {
     for (const message of messages || []) {
       try {
         await send(peer, message.text, message.keyboard, message.photo);
+        await rememberLine(userId, activeChannel, 'assistant', {
+          text: message.text,
+          buttons: buttonsOf(message.keyboard)
+        }, activeRequest);
         out.push(message);
       } catch (error) {
         const code = error && error.code;
@@ -254,8 +276,26 @@ function createBot(options) {
     const userId = String((input && input.userId) || '').replace(/\D/g, '');
     if (!input || !userId) return [];
     const fresh = Object.assign({}, input, { userId });
+    activeChannel = fresh.place === 'web' ? 'web' : 'vk';
+    activeRequest = fresh.requestKey || (fresh.messageId ? `vk:${fresh.peerId}:${fresh.messageId}` : '');
     if (fresh.place === 'wall') return runWall(fresh, now, ctx);
-    if (fresh.messageId && rememberSeen(`m:${fresh.peerId}:${fresh.messageId}`)) return [];
+    const requestKey = fresh.requestKey || (fresh.messageId ? `vk:${fresh.peerId}:${fresh.messageId}` : '');
+    if (requestKey && store.beginRequest) {
+      const gate = await store.beginRequest(userId, requestKey);
+      if (gate && gate.done) {
+        if (fresh.place !== 'web' && gate.response && Array.isArray(gate.response.messages) && store.markDelivered && !gate.delivered) {
+          await deliver(fresh.peerId, gate.response.messages);
+          await store.markDelivered(requestKey);
+        }
+        return gate.response && Array.isArray(gate.response.messages) ? gate.response.messages : [];
+      }
+      if (gate && gate.pending) return null;
+      if (gate && gate.interrupted) {
+        const note = [{ text: 'Предыдущий запрос не завершился. Напишите ещё раз.', keyboard: menuKeyboard() }];
+        if (fresh.place !== 'web') await deliver(fresh.peerId, note);
+        return note;
+      }
+    } else if (fresh.messageId && rememberSeen(`m:${fresh.peerId}:${fresh.messageId}`)) return [];
     let user = null;
     try {
       user = await store.getUser(userId);
@@ -278,6 +318,12 @@ function createBot(options) {
     }
     const result = turn(user, fresh, ctx);
     if (result.ignore) return [];
+    if (result.historyAction === 'clearhistory' && store.clearMessages) {
+      try { await store.clearMessages(userId); } catch (error) { console.error('История не очистилась.'); }
+    }
+    if (String(fresh.text || '').trim()) {
+      await rememberLine(userId, activeChannel, 'user', { text: String(fresh.text).slice(0, 500) }, activeRequest);
+    }
     if (result.publish) await shareLibrary(result.publish);
     const card = await openClient(userId);
     if (card.blocked) {
@@ -350,7 +396,16 @@ function createBot(options) {
   function handle(input) {
     const id = String((input && (input.userId || input.commentId)) || 'x');
     const prev = tails.get(id) || Promise.resolve();
-    const runNext = prev.then(() => run(input), () => run(input));
+    const runNext = prev.then(() => {
+      const locked = () => run(input).then(async messages => {
+        if (messages == null) return [];
+        const key = input && (input.requestKey || (input.messageId ? `vk:${input.peerId}:${input.messageId}` : ''));
+        if (key && store.finishRequest) await store.finishRequest(key, { messages: messages || [] });
+        if (key && store.markDelivered && input && input.place !== 'web') await store.markDelivered(key);
+        return messages;
+      });
+      return store.withUserLock ? store.withUserLock(id, locked) : locked();
+    }, () => run(input));
     tails.set(id, runNext.then(() => {}, () => {}));
     return runNext;
   }
