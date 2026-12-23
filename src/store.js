@@ -58,6 +58,7 @@ function createStore(dir) {
     if (!memory.settings || typeof memory.settings !== 'object') memory.settings = { publicSections: true };
     if (typeof memory.settings.publicSections !== 'boolean') memory.settings.publicSections = true;
     if (!Array.isArray(memory.library)) memory.library = [];
+    if (!memory.webUsers || typeof memory.webUsers !== 'object') memory.webUsers = {};
     return memory;
   }
 
@@ -82,6 +83,74 @@ function createStore(dir) {
         if (!key) return;
         const data = await load();
         data.users[key] = structuredClone(user);
+        await persist();
+      });
+    },
+    findClient(userId) {
+      const id = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        if (!id) return null;
+        const data = await load();
+        const card = data.cards[id];
+        if (!card) return null;
+        return { linked: true, blocked: Boolean(card.blocked), name: card.name || '' };
+      });
+    },
+    linkWebClient(userId) {
+      const id = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        if (!id) return null;
+        const data = await load();
+        if (!data.cards[id]) {
+          data.cards[id] = {
+            userId: id,
+            name: '',
+            username: '',
+            photo: '',
+            blocked: false,
+            member: null,
+            messages: 0,
+            recipes: 0
+          };
+          await persist();
+        }
+        const card = data.cards[id];
+        return { linked: true, blocked: Boolean(card.blocked), name: card.name || '' };
+      });
+    },
+    getWebUser(userId) {
+      const key = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        if (!key) return null;
+        const data = await load();
+        if (data.webUsers[key]) return structuredClone(data.webUsers[key]);
+        const vkUser = data.users[key];
+        if (!vkUser) return null;
+        return {
+          id: key,
+          mode: 'menu',
+          draft: {},
+          lastRecipe: null,
+          stepIndex: 0,
+          favorites: Array.isArray(vkUser.favorites) ? structuredClone(vkUser.favorites) : [],
+          favSeq: Number(vkUser.favSeq) || 0,
+          book: Array.isArray(vkUser.book) ? structuredClone(vkUser.book) : [],
+          bookSeq: Number(vkUser.bookSeq) || 0,
+          history: [],
+          usageDay: '',
+          usageCount: 0,
+          wallDay: '',
+          wallCount: 0,
+          webLog: []
+        };
+      });
+    },
+    saveWebUser(user) {
+      const key = String(user && user.id || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        if (!key) return;
+        const data = await load();
+        data.webUsers[key] = structuredClone(user);
         await persist();
       });
     },

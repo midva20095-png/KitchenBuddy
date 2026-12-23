@@ -13,6 +13,7 @@ const { createVk } = require('./src/vk');
 const { createBot } = require('./src/bot');
 const { startPoll } = require('./src/poll');
 const { startServer } = require('./src/server');
+const { createWebApi } = require('./src/web-api');
 
 const config = loadConfig();
 const state = {
@@ -112,14 +113,45 @@ console.log(`Кухонный помощник слушает порт ${config.
 if (!config.gigaConfigured) console.log('GIGACHAT_AUTH_KEY не задан. Рецепты появятся, когда ключ будет в переменных.');
 refreshSource();
 setInterval(refreshSource, 30 * 60 * 1000);
+function openWeb(store) {
+  holder.web = createWebApi({
+    store,
+    giga,
+    config,
+    lessons,
+    key: process.env.KITCHEN_WEB_KEY,
+    readBody
+  });
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('big'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
 openStore().then(store => {
   holder.store = store;
+  openWeb(store);
   startBot(store);
 }).catch(error => {
   console.error('Хранилище не запустилось.');
   state.clients = 'файл: база не открылась';
   const file = createStore(config.dataDir);
   holder.store = file;
+  openWeb(file);
   startBot(file);
 });
 
