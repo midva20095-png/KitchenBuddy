@@ -52,6 +52,25 @@ test('веб-диалог не меняет состояние переписк�
   assert.equal(await store.findClient('77'), null);
 });
 
+test('повторная веб-привязка не меняет существующего клиента VK', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kitchen-web-link-'));
+  const store = createStore(dir);
+  await store.ensureClient('42', { name: 'Мария', username: 'maria' }, '55');
+  const before = await store.findClient('42');
+  const api = createWebApi({
+    store,
+    config: { groupId: '55', communityName: 'Кухня', botName: 'Кухонный', dailyLimit: 40, wallHourLimit: 30, aiParallel: 2 },
+    giga: { complete: async () => { throw new Error('idle'); } },
+    key: 'web-secret-key-value',
+    readBody: async () => '{}'
+  });
+  const linked = await api.turn('42', 'меню', null);
+  const after = await store.findClient('42');
+  assert.equal(linked.linked, true);
+  assert.equal(after.name, before.name);
+  assert.equal(after.name, 'Мария');
+});
+
 test('веб-канал закрыт без ключа', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kitchen-web-key-'));
   const store = createStore(dir);
