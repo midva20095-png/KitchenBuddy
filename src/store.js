@@ -5,6 +5,7 @@ const path = require('path');
 const { normalize } = require('./text');
 const { matchCatalog } = require('./catalog');
 const { familyIds } = require('./menu');
+const { mergeBooks, bookOf, dialogOf, attachBook } = require('./book');
 
 function catalogKey() {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -34,6 +35,7 @@ function createStore(dir) {
   const file = path.join(dir, 'kitchen.json');
   let chain = Promise.resolve();
   let memory = null;
+  const locks = new Map();
 
   function enqueue(fn) {
     const run = chain.then(fn, fn);
@@ -59,7 +61,70 @@ function createStore(dir) {
     if (typeof memory.settings.publicSections !== 'boolean') memory.settings.publicSections = true;
     if (!Array.isArray(memory.library)) memory.library = [];
     if (!memory.webUsers || typeof memory.webUsers !== 'object') memory.webUsers = {};
+    if (!memory.books || typeof memory.books !== 'object') memory.books = {};
+    if (!memory.dialogs || typeof memory.dialogs !== 'object') memory.dialogs = {};
+    if (!memory.messages || typeof memory.messages !== 'object') memory.messages = {};
+    if (!memory.requests || typeof memory.requests !== 'object') memory.requests = {};
+    if (!memory.messageSeq) memory.messageSeq = 0;
+    migrateFile(memory);
     return memory;
+  }
+
+  function migrateFile(data) {
+    const ids = new Set([...Object.keys(data.users || {}), ...Object.keys(data.webUsers || {})]);
+    for (const id of ids) {
+      const vk = data.users[id];
+      const web = data.webUsers[id];
+      if (!(data.dialogs[id] && data.books[id])) {
+        const merged = mergeBooks(vk || {}, web || {});
+        if (merged.overflow) continue;
+        data.books[id] = bookOf(merged);
+        const source = web && (!vk || String(web.updatedAt || '') > String(vk.updatedAt || '')) ? web : (vk || web || { id });
+        data.dialogs[id] = dialogOf(Object.assign({ id }, source));
+      }
+      if (!data.messages[id]) data.messages[id] = [];
+      const history = Array.isArray(vk && vk.history) ? vk.history : [];
+      if (history.length && !data.messages[id].length) {
+        data.messageSeq += 1;
+        data.messages[id].push({
+          id: data.messageSeq, channel: 'vk', role: 'note', incomplete: true, buttons: [],
+          text: 'Неполная история ВКонтакте. Ниже только сохранённый контекст помощника, без дат и без полной переписки.'
+        });
+        for (const item of history) {
+          if (!item || !item.content) continue;
+          data.messageSeq += 1;
+          data.messages[id].push({
+            id: data.messageSeq, channel: 'vk', role: item.role === 'user' ? 'user' : 'assistant',
+            text: String(item.content), buttons: [], incomplete: true
+          });
+        }
+      }
+      const webLog = Array.isArray(web && web.webLog) ? web.webLog : [];
+      for (const item of webLog) {
+        if (!item || !item.text) continue;
+        data.messageSeq += 1;
+        data.messages[id].push({
+          id: data.messageSeq, channel: 'web', role: item.role === 'user' ? 'user' : 'assistant',
+          text: String(item.text), buttons: item.buttons || [], incomplete: false
+        });
+      }
+    }
+  }
+
+  function readShared(data, id) {
+    migrateFile(data);
+    if (!data.dialogs[id] && !data.books[id] && !data.users[id]) return null;
+    const dialog = data.dialogs[id] || { id };
+    return attachBook(dialog, data.books[id] || bookOf(data.users[id]));
+  }
+
+  function writeShared(data, user) {
+    const id = String(user && user.id || '').replace(/\D/g, '');
+    if (!id) return;
+    data.books[id] = bookOf(user);
+    data.dialogs[id] = dialogOf(user);
+    data.dialogs[id].id = id;
+    data.users[id] = attachBook(data.dialogs[id], data.books[id]);
   }
 
   async function persist() {
@@ -71,10 +136,11 @@ function createStore(dir) {
 
   return {
     getUser(id) {
-      const key = String(id);
+      const key = String(id || '').replace(/\D/g, '') || String(id);
       return enqueue(async () => {
         const data = await load();
-        return data.users[key] ? structuredClone(data.users[key]) : null;
+        const user = readShared(data, key);
+        return user ? structuredClone(user) : null;
       });
     },
     saveUser(user) {
@@ -82,7 +148,7 @@ function createStore(dir) {
       return enqueue(async () => {
         if (!key) return;
         const data = await load();
-        data.users[key] = structuredClone(user);
+        writeShared(data, user);
         await persist();
       });
     },
@@ -119,38 +185,82 @@ function createStore(dir) {
       });
     },
     getWebUser(userId) {
-      const key = String(userId || '').replace(/\D/g, '');
-      return enqueue(async () => {
-        if (!key) return null;
-        const data = await load();
-        if (data.webUsers[key]) return structuredClone(data.webUsers[key]);
-        const vkUser = data.users[key];
-        if (!vkUser) return null;
-        return {
-          id: key,
-          mode: 'menu',
-          draft: {},
-          lastRecipe: null,
-          stepIndex: 0,
-          favorites: Array.isArray(vkUser.favorites) ? structuredClone(vkUser.favorites) : [],
-          favSeq: Number(vkUser.favSeq) || 0,
-          book: Array.isArray(vkUser.book) ? structuredClone(vkUser.book) : [],
-          bookSeq: Number(vkUser.bookSeq) || 0,
-          history: [],
-          usageDay: '',
-          usageCount: 0,
-          wallDay: '',
-          wallCount: 0,
-          webLog: []
-        };
-      });
+      return this.getUser(userId);
     },
     saveWebUser(user) {
-      const key = String(user && user.id || '').replace(/\D/g, '');
+      return this.saveUser(user);
+    },
+    withUserLock(userId, fn) {
+      const key = String(userId || '');
+      const prev = locks.get(key) || Promise.resolve();
+      const next = prev.then(fn, fn);
+      locks.set(key, next.then(() => {}, () => {}));
+      return next;
+    },
+    listMessages(userId, after) {
+      const key = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        const data = await load();
+        const cursor = Number(after) || 0;
+        return (data.messages[key] || []).filter(item => item.id > cursor).map(item => structuredClone(item));
+      });
+    },
+    appendMessage(userId, message) {
+      const key = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        if (!key || !message) return null;
+        const data = await load();
+        if (!data.messages[key]) data.messages[key] = [];
+        data.messageSeq += 1;
+        data.messages[key].push({
+          id: data.messageSeq,
+          channel: message.channel === 'vk' ? 'vk' : 'web',
+          role: message.role === 'user' ? 'user' : (message.role === 'note' ? 'note' : 'assistant'),
+          text: String(message.text || '').slice(0, 4000),
+          buttons: message.buttons || [],
+          incomplete: Boolean(message.incomplete),
+          createdAt: new Date().toISOString()
+        });
+        await persist();
+        return data.messageSeq;
+      });
+    },
+    clearMessages(userId) {
+      const key = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        const data = await load();
+        data.messages[key] = [];
+        await persist();
+      });
+    },
+    beginRequest(userId, requestKey) {
+      const key = String(requestKey || '');
+      return enqueue(async () => {
+        if (!key) return { fresh: true };
+        const data = await load();
+        const row = data.requests[key];
+        if (row && row.status === 'done') return { fresh: false, done: true, response: row.response, delivered: Boolean(row.delivered) };
+        if (row && row.status === 'pending' && Date.now() - row.updated < 120000) return { fresh: false, pending: true };
+        if (row && row.status === 'pending') return { fresh: false, interrupted: true };
+        data.requests[key] = { userId: String(userId), status: 'pending', updated: Date.now(), delivered: false };
+        await persist();
+        return { fresh: true };
+      });
+    },
+    finishRequest(requestKey, response) {
+      const key = String(requestKey || '');
       return enqueue(async () => {
         if (!key) return;
         const data = await load();
-        data.webUsers[key] = structuredClone(user);
+        data.requests[key] = Object.assign({}, data.requests[key], { status: 'done', response, updated: Date.now() });
+        await persist();
+      });
+    },
+    markDelivered(requestKey) {
+      const key = String(requestKey || '');
+      return enqueue(async () => {
+        const data = await load();
+        if (data.requests[key]) data.requests[key].delivered = true;
         await persist();
       });
     },
@@ -404,7 +514,7 @@ function createStore(dir) {
         const data = await load();
         const card = data.cards[id];
         if (!card) return null;
-        const state = data.users[id];
+        const state = data.books[id] || data.users[id];
         const favorites = state && Array.isArray(state.favorites) ? state.favorites.map(item => item.title) : [];
         return {
           user: {

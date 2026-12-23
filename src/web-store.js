@@ -3,10 +3,10 @@
 function createWebStore(store) {
   return {
     getUser(id) {
-      return store.getWebUser(id);
+      return store.getUser(id);
     },
     saveUser(user) {
-      return store.saveWebUser(user);
+      return store.saveUser(user);
     },
     async ensureClient(userId) {
       const link = store.linkWebClient || store.findClient;
@@ -23,7 +23,14 @@ function createWebStore(store) {
     catalogPhoto: store.catalogPhoto ? (...args) => store.catalogPhoto(...args) : null,
     publishLibrary: store.publishLibrary ? (...args) => store.publishLibrary(...args) : null,
     saveShared: store.saveShared ? (...args) => store.saveShared(...args) : null,
-    markShared: store.markShared ? (...args) => store.markShared(...args) : null
+    markShared: store.markShared ? (...args) => store.markShared(...args) : null,
+    withUserLock: store.withUserLock ? (...args) => store.withUserLock(...args) : null,
+    listMessages: store.listMessages ? (...args) => store.listMessages(...args) : null,
+    appendMessage: store.appendMessage ? (...args) => store.appendMessage(...args) : null,
+    clearMessages: store.clearMessages ? (...args) => store.clearMessages(...args) : null,
+    beginRequest: store.beginRequest ? (...args) => store.beginRequest(...args) : null,
+    finishRequest: store.finishRequest ? (...args) => store.finishRequest(...args) : null,
+    markDelivered: store.markDelivered ? (...args) => store.markDelivered(...args) : null
   };
 }
 

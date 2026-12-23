@@ -311,7 +311,27 @@ function backKeyboard() {
   return menuKeyboard();
 }
 
+function buttonsOf(keyboard) {
+  if (!keyboard) return [];
+  let parsed = keyboard;
+  if (typeof keyboard === 'string') {
+    try { parsed = JSON.parse(keyboard); } catch (error) { return []; }
+  }
+  const rows = parsed && Array.isArray(parsed.buttons) ? parsed.buttons : [];
+  return rows.map(row => (row || []).map(button => {
+    const action = button && button.action ? button.action : {};
+    let payload = {};
+    try { payload = JSON.parse(action.payload || '{}'); } catch (error) { payload = {}; }
+    return {
+      label: String(action.label || '').slice(0, 40),
+      payload,
+      color: button && button.color ? String(button.color) : 'secondary'
+    };
+  }).filter(button => button.label));
+}
+
 module.exports = {
+  buttonsOf,
   fitLabel,
   textButton,
   board,
