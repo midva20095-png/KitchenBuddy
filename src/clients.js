@@ -78,6 +78,11 @@ const SCHEMA = [
     recipe JSONB NOT NULL,
     user_id TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS web_dialog_state (
+    user_id BIGINT PRIMARY KEY,
+    body JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`
 ];
 
@@ -165,6 +170,56 @@ function createClients(connectionString, options) {
     const body = result.rows[0] && result.rows[0].body;
     if (!body || typeof body !== 'object') return null;
     return structuredClone(body);
+  }
+
+  async function findClient(userId) {
+    const id = cleanId(userId);
+    if (!id) return null;
+    const result = await query('SELECT name, blocked FROM clients WHERE user_id = $1', [id]);
+    const row = result.rows[0];
+    if (!row) return null;
+    return { linked: true, blocked: Boolean(row.blocked), name: row.name || '' };
+  }
+
+  function seedWebUser(id, vkUser) {
+    if (!vkUser || typeof vkUser !== 'object') return null;
+    return {
+      id: String(id),
+      mode: 'menu',
+      draft: {},
+      lastRecipe: null,
+      stepIndex: 0,
+      favorites: Array.isArray(vkUser.favorites) ? structuredClone(vkUser.favorites) : [],
+      favSeq: Number(vkUser.favSeq) || 0,
+      book: Array.isArray(vkUser.book) ? structuredClone(vkUser.book) : [],
+      bookSeq: Number(vkUser.bookSeq) || 0,
+      history: [],
+      usageDay: '',
+      usageCount: 0,
+      wallDay: '',
+      wallCount: 0,
+      webLog: []
+    };
+  }
+
+  async function getWebUser(userId) {
+    const id = cleanId(userId);
+    if (!id) return null;
+    const result = await query('SELECT body FROM web_dialog_state WHERE user_id = $1', [id]);
+    const body = result.rows[0] && result.rows[0].body;
+    if (body && typeof body === 'object') return structuredClone(body);
+    return seedWebUser(id, await getUser(id));
+  }
+
+  async function saveWebUser(user) {
+    const id = cleanId(user && user.id);
+    if (!id) return;
+    await query(
+      `INSERT INTO web_dialog_state (user_id, body, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET body = EXCLUDED.body, updated_at = NOW()`,
+      [id, JSON.stringify(user)]
+    );
   }
 
   async function saveUser(user) {
@@ -590,6 +645,9 @@ function createClients(connectionString, options) {
     query,
     getUser,
     saveUser,
+    getWebUser,
+    saveWebUser,
+    findClient,
     ensureClient,
     note,
     hasComment,

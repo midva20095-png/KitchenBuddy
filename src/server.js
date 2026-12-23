@@ -76,6 +76,17 @@ function startServer(options) {
   const admin = createAdmin({ config, holder: options.holder || {} });
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (url.pathname.startsWith('/api/web/')) {
+      const web = options.holder && options.holder.web;
+      if (!web) {
+        sendJson(res, 503, { error: 'Веб-канал ещё не готов.' });
+        return;
+      }
+      web.handle(req, res, url).catch(() => {
+        if (!res.headersSent) sendJson(res, 500, { error: 'Ошибка' });
+      });
+      return;
+    }
     if (url.pathname === '/health') {
       const body = JSON.stringify({ ok: true, vk: Boolean(state.vkOnline) });
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
