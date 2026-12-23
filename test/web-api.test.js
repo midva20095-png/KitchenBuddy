@@ -8,7 +8,7 @@ const path = require('path');
 const { createStore } = require('../src/store');
 const { createWebApi } = require('../src/web-api');
 
-test('веб-диалог не меняет состояние переписки ВКонтакте и не создаёт клиента', async () => {
+test('веб-диалог не меняет состояние переписки ВКонтакте и создаёт клиента только по id VK', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kitchen-web-'));
   const store = createStore(dir);
   await store.saveUser({
@@ -34,7 +34,7 @@ test('веб-диалог не меняет состояние переписк�
   });
 
   const denied = await api.turn('42', 'меню', null);
-  assert.equal(denied.linked, false);
+  assert.equal(denied.linked, true);
   assert.match(denied.messages[0].text, /Кухонный Помощник/);
   assert.equal(denied.messages[0].buttons[0][0].label, 'Поиск рецептов');
 
@@ -46,7 +46,10 @@ test('веб-диалог не меняет состояние переписк�
   const web = await store.getWebUser('42');
   assert.equal(web.mode, 'menu');
   assert.equal(web.favorites[0].title, 'Сырники');
-  assert.equal(await store.findClient('42'), null);
+  const card = await store.findClient('42');
+  assert.equal(card.linked, true);
+  assert.equal(card.name, '');
+  assert.equal(await store.findClient('77'), null);
 });
 
 test('веб-канал закрыт без ключа', async () => {

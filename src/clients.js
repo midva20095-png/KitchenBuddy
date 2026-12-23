@@ -181,6 +181,20 @@ function createClients(connectionString, options) {
     return { linked: true, blocked: Boolean(row.blocked), name: row.name || '' };
   }
 
+  async function linkWebClient(userId) {
+    const id = cleanId(userId);
+    if (!id) return null;
+    const existing = await findClient(id);
+    if (existing) return existing;
+    await query(
+      `INSERT INTO clients (user_id, messages)
+       VALUES ($1, 0)
+       ON CONFLICT (user_id) DO NOTHING`,
+      [id]
+    );
+    return findClient(id);
+  }
+
   function seedWebUser(id, vkUser) {
     if (!vkUser || typeof vkUser !== 'object') return null;
     return {
@@ -648,6 +662,7 @@ function createClients(connectionString, options) {
     getWebUser,
     saveWebUser,
     findClient,
+    linkWebClient,
     ensureClient,
     note,
     hasComment,

@@ -39,7 +39,8 @@ function recipeOf(user) {
     servings: String(recipe.servings || '').slice(0, 80),
     ingredients: Array.isArray(recipe.ingredients) ? recipe.ingredients.map(item => String(item).slice(0, 200)).slice(0, 40) : [],
     steps: Array.isArray(recipe.steps) ? recipe.steps.map(item => String(item).slice(0, 400)).slice(0, 30) : [],
-    tip: String(recipe.tip || '').slice(0, 300)
+    tip: String(recipe.tip || '').slice(0, 300),
+    shop: (Array.isArray(recipe.shop) ? recipe.shop.map(item => String(item)).join('\n') : String(recipe.shop || '')).slice(0, 500)
   };
 }
 
@@ -83,7 +84,7 @@ function createWebApi(options) {
 
   async function snapshot(userId) {
     const user = await store.getWebUser(userId);
-    const card = store.findClient ? await store.findClient(userId) : null;
+    const card = store.linkWebClient ? await store.linkWebClient(userId) : (store.findClient ? await store.findClient(userId) : null);
     return {
       linked: Boolean(card),
       blocked: Boolean(card && card.blocked),
@@ -93,7 +94,7 @@ function createWebApi(options) {
   }
 
   async function turn(userId, text, payload) {
-    const card = store.findClient ? await store.findClient(userId) : null;
+    const card = store.linkWebClient ? await store.linkWebClient(userId) : (store.findClient ? await store.findClient(userId) : null);
     if (card && card.blocked) {
       return { linked: true, blocked: true, messages: [{ role: 'assistant', text: 'Сейчас бот вам не отвечает.', buttons: [] }], recipe: null };
     }

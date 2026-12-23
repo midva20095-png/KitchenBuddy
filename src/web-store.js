@@ -9,8 +9,9 @@ function createWebStore(store) {
       return store.saveWebUser(user);
     },
     async ensureClient(userId) {
-      if (!store.findClient) return { isNew: false, blocked: false, name: '', linked: false };
-      const card = await store.findClient(userId);
+      const link = store.linkWebClient || store.findClient;
+      if (!link) return { isNew: false, blocked: false, name: '', linked: false };
+      const card = await link.call(store, userId);
       if (!card) return { isNew: false, blocked: false, name: '', linked: false };
       return { isNew: false, blocked: Boolean(card.blocked), name: card.name || '', linked: true };
     },

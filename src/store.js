@@ -96,6 +96,28 @@ function createStore(dir) {
         return { linked: true, blocked: Boolean(card.blocked), name: card.name || '' };
       });
     },
+    linkWebClient(userId) {
+      const id = String(userId || '').replace(/\D/g, '');
+      return enqueue(async () => {
+        if (!id) return null;
+        const data = await load();
+        if (!data.cards[id]) {
+          data.cards[id] = {
+            userId: id,
+            name: '',
+            username: '',
+            photo: '',
+            blocked: false,
+            member: null,
+            messages: 0,
+            recipes: 0
+          };
+          await persist();
+        }
+        const card = data.cards[id];
+        return { linked: true, blocked: Boolean(card.blocked), name: card.name || '' };
+      });
+    },
     getWebUser(userId) {
       const key = String(userId || '').replace(/\D/g, '');
       return enqueue(async () => {
